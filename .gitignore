@@ -1,0 +1,9 @@
+# participants' voice recordings - never publish
+collective/
+recording_stats.json
+
+# local Python environment / caches
+.venv/
+__pycache__/
+*.pyc
+*.tmp
