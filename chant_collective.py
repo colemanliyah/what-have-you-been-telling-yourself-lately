@@ -8,9 +8,10 @@ chant_collective.py - final draft. Four buttons on an Arduino Nano 33 IoT
   tap 2  add to collective - saves your recording (a .wav in the collective/ folder)
                           and plays sound_effects/success.
                           Only the newest 4 are kept; older ones are deleted.
-  tap 3  play collective - plays the 4 saved recordings: the first goes through
-                          its descent, then the next joins on top, and so on, until
-                          all four are chanting together.
+  tap 3  play collective - all 4 saved recordings start together and sink at the
+                          same pace; one voice at a time is in the spotlight (loud)
+                          while the others murmur underneath, drifting between
+                          voices; as they reach the chant, all become equally loud.
   tap 4  stop           - stop all sound, instantly
   knob on A0           - volume (keyboard: - and =)
   hold 2 (2 s)         - remove my recording from the collective (only the one
@@ -39,6 +40,9 @@ MELT_START = 0.5         # where words start fading into the drone
 TARGET_HZ = 136.1        # every chant lands on this note
 COLLECTIVE_SIZE = 4      # how many saved voices play together
 LAYER_LEVEL = 0.6        # voices already holding, while a new one is speaking
+COLLECTIVE_RAMP_SECONDS = 30   # play collective: how long all voices take to reach the chant
+SPOT_SECONDS = (3.0, 5.0)      # play collective: how long one voice stays in the spotlight
+BACKGROUND_LEVEL = 0.15        # play collective: volume of the voices not in the spotlight
 COLLECTIVE_DIR = Path(__file__).resolve().parent / "collective"
 SFX_DIR = Path(__file__).resolve().parent / "sound_effects"
 STATS_FILE = Path(__file__).resolve().parent / "recording_stats.json"
@@ -279,8 +283,9 @@ class Track:
     lowering toward 136.1 Hz, fading into its drone, then holding there.
     Keeps its own hum, tuned to its owner's voice."""
 
-    def __init__(self, loop, start_delay=0.0):
+    def __init__(self, loop, start_delay=0.0, ramp=None):
         self.loop = loop
+        self.ramp = ramp or RAMP_SECONDS
         self.f0 = detect_pitch(loop)
         target = TARGET_HZ if self.f0 >= TARGET_HZ else TARGET_HZ / 2  # always go down
         self.target_ratio = target / self.f0
@@ -295,10 +300,12 @@ class Track:
         self.gain = None
         self.src = None         # file it came from (collective playback)
         self.removed = False    # fading out because its owner removed it
+        self.spot_w = 0.0       # play collective: how much it's in the spotlight (0..1)
+        self.weave_g = 0.0
 
     @property
     def deep(self):
-        return float(np.clip(self.t / (RAMP_SECONDS * SR), 0, 1))
+        return float(np.clip(self.t / (self.ramp * SR), 0, 1))
 
     @property
     def started(self):
@@ -437,6 +444,8 @@ class Engine:
         self.current_file = None   # where it was saved, so its owner can remove it
         self.tracks = []
         self.master = 1.0          # fades to 0 on a stop
+        self.spotlight = None      # play collective: the voice currently heard clearly
+        self.spot_left = 0.0
         self.crumple = load_effect("crumple")
         self.success = load_effect("success")
         self.start = load_effect("start")
@@ -545,12 +554,13 @@ class Engine:
         # one after another: each starts when the previous reaches full depth
         tracks = []
         for i, (path, l) in enumerate(loops):
-            tr = Track(l, start_delay=i * RAMP_SECONDS)
+            tr = Track(l, ramp=COLLECTIVE_RAMP_SECONDS)  # all start together
             tr.src = path
             tracks.append(tr)
         with self.lock:
             self.tracks = tracks
             self.master = 1.0
+            self.spotlight, self.spot_left = None, 0.0
             self.state = "collective"
         return ""
 
@@ -573,16 +583,20 @@ class Engine:
             kept = [tr for tr, _ in outs if not tr.removed] or [outs[-1][0]]
             newest = kept[-1]
             n = len(kept)
+            if state == "collective":
+                self._weave(kept, frames)
             for tr, (sig, send) in outs:
                 if tr.removed:
                     g = 0.0
+                elif state == "collective":
+                    g = tr.weave_g
                 elif newest.deep >= 1:                 # everyone has arrived: equal voices
                     g = 1.2 / np.sqrt(n)
                 elif tr is newest:                   # the one currently speaking
                     g = 1.0
                 else:                                # chants already holding underneath
                     g = LAYER_LEVEL / np.sqrt(n - 1)
-                rate = 0.08 if tr.removed else 0.02  # a removed voice leaves within ~3 s
+                rate = 0.08 if tr.removed else (1.0 if state == "collective" else 0.02)
                 tr.gain = g if tr.gain is None else tr.gain + rate * (g - tr.gain)
                 dry += sig * tr.gain
                 wet += sig * tr.gain * send
@@ -605,6 +619,25 @@ class Engine:
         if self.state != "recording":
             self.level = float(np.abs(outdata).max())
 
+
+    def _weave(self, kept, frames):
+        """Play collective: drift the spotlight from voice to voice (random order,
+        ~1 s crossfades); the others stay quietly underneath. As the voices melt
+        into the chant, the spotlight dissolves until all are equally loud."""
+        dt = frames / SR
+        self.spot_left -= dt
+        if self.spotlight not in kept or self.spot_left <= 0:
+            choices = [t for t in kept if t is not self.spotlight] or kept
+            self.spotlight = choices[int(self.rng.integers(len(choices)))]
+            self.spot_left = float(self.rng.uniform(*SPOT_SECONDS))
+        a = 1 - np.exp(-dt / 1.0)  # ~1 s crossfade
+        u = float(np.clip((min(t.deep for t in kept) - MELT_START) / (1 - MELT_START), 0, 1))
+        melt = u * u * (3 - 2 * u)
+        equal = 1.2 / np.sqrt(len(kept))
+        for t in kept:
+            t.spot_w += a * ((1.0 if t is self.spotlight else 0.0) - t.spot_w)
+            weave = BACKGROUND_LEVEL + (1 - BACKGROUND_LEVEL) * t.spot_w
+            t.weave_g = (1 - melt) * weave + melt * equal
 
     def _mix_sfx(self, outdata):
         """Add the sound effect (if one is playing) on top, untouched by fades."""
@@ -766,7 +799,8 @@ def main():
             pygame.draw.rect(screen, col, (x0, y, int(bw * d), bh), border_radius=6)
             pygame.draw.line(screen, (190, 190, 210), (melt_x, y - 3), (melt_x, y + bh + 3), 2)
             if state == "collective":
-                lab = small.render(f"voice {i + 1}", True, (160, 160, 180) if tr.started else (90, 90, 105))
+                lit = tr is engine.spotlight and tr.deep < 1
+                lab = small.render(f"voice {i + 1}", True, (255, 230, 150) if lit else (140, 140, 160))
                 screen.blit(lab, (x0 - lab.get_width() - 8, y + 1))
             y += bh + 12
         if rows and state == "mine":
@@ -782,7 +816,9 @@ def main():
         if rows and state == "collective":
             started = sum(1 for tr in rows if tr.started)
             done = all(tr.deep >= 1 for tr in rows)
-            txt = "all voices chanting together" if done else f"voice {started} of {len(rows)} joining"
+            spot = next((i + 1 for i, tr in enumerate(rows) if tr is engine.spotlight), None)
+            txt = ("all voices chanting together" if done else
+                   f"drifting between voices - now voice {spot}" if spot else "drifting between voices")
             sg = font.render(txt, True, (190, 190, 210))
             screen.blit(sg, sg.get_rect(center=(W // 2, y + 14)))
 
